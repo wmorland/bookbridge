@@ -1,7 +1,6 @@
 import logging
 import os
 import re
-from datetime import date
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -174,6 +173,39 @@ class StorygraphClient:
         logger.warning(
             "StoryGraph session expired — re-authenticate in Settings to resume progress sync"
         )
+
+    @staticmethod
+    def _extract_status_label(html: str) -> str:
+        if not html:
+            return ""
+        soup = BeautifulSoup(html, "html.parser")
+        node = soup.select_one(".read-status-label")
+        return node.get_text(" ", strip=True) if node else ""
+
+    @staticmethod
+    def _extract_started_at(html: str) -> Optional[str]:
+        """The read's existing start date, or None when the page doesn't carry one.
+
+        Best-effort: StoryGraph only renders a start date field for some reads. None
+        means "unknown", never "started today" — callers must not substitute a date
+        of their own.
+        """
+        if not html:
+            return None
+
+        patterns = [
+            r'name=["\']read_status\[(?:started_on|start_date|date_started)\]["\'][^>]*'
+            r'value=["\'](\d{4}-\d{2}-\d{2})["\']',
+            r'value=["\'](\d{4}-\d{2}-\d{2})["\'][^>]*'
+            r'name=["\']read_status\[(?:started_on|start_date|date_started)\]["\']',
+            r'class=["\'][^"\']*read-status-(?:started-on|start-date)[^"\']*["\'][^>]*'
+            r'value=["\'](\d{4}-\d{2}-\d{2})["\']',
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, html, flags=re.IGNORECASE)
+            if match:
+                return match.group(1)
+        return None
 
     @staticmethod
     def _extract_book_num_of_pages(html: str) -> str:
@@ -586,10 +618,7 @@ class StorygraphClient:
 
         soup = BeautifulSoup(resp.text, "html.parser")
 
-        status_text = ""
-        status_label = soup.select_one(".read-status-label")
-        if status_label:
-            status_text = status_label.get_text(" ", strip=True)
+        status_text = self._extract_status_label(resp.text)
 
         progress_type = "percentage"
         progress_type_el = soup.select_one(".read-status-progress-type option[selected='selected']")
@@ -627,12 +656,32 @@ class StorygraphClient:
                     "id": f"{book_id}_read",
                     "edition_id": book_id,
                     "progress_pages": progress_pages,
-                    "started_at": date.today().isoformat(),
+                    "started_at": self._extract_started_at(resp.text),
                 }
             ],
         }
 
-    def update_status(self, book_id: str, status_id: int) -> bool:
+    def get_read_status(self, book_id: str) -> Optional[int]:
+        """The book's current shelf status on StoryGraph, or None if undeterminable.
+
+        None means "unknown" — callers must fail safe and leave the status alone,
+        because StoryGraph restamps a read's start date whenever the status changes.
+        """
+        if not book_id:
+            return None
+
+        cookie_fingerprint = self._session_cookie()
+        if cookie_fingerprint and self._auth_expired_cookie == cookie_fingerprint:
+            return None
+
+        page = self._request(f"/books/{book_id}", allow_redirects=False)
+        if not page or page.status_code != 200 or self._is_sign_in_redirect(page):
+            self._note_auth_expired(cookie_fingerprint, page)
+            return None
+
+        return self._parse_status_id(self._extract_status_label(page.text))
+
+    def update_status(self, book_id: str, status_id: int, *, allow_rereading: bool = False) -> bool:
         status_map = {
             1: "to-read",
             2: "currently-reading",
@@ -644,8 +693,20 @@ class StorygraphClient:
         if not book_id or not status:
             return False
 
+        # "rereading" opens a NEW read on StoryGraph, stamped with today's date, which
+        # moves the book's "started reading" date. It is only ever correct when the
+        # caller has confirmed the book is finished and is deliberately starting it
+        # again — never as a retry for a failed write.
+        if allow_rereading and status == "currently-reading":
+            status = "rereading"
+
+        cookie_fingerprint = self._session_cookie()
+        if cookie_fingerprint and self._auth_expired_cookie == cookie_fingerprint:
+            return False
+
         page = self._request(f"/books/{book_id}", allow_redirects=False)
         if not page or page.status_code != 200 or self._is_sign_in_redirect(page):
+            self._note_auth_expired(cookie_fingerprint, page)
             return False
 
         csrf = self._extract_csrf(page.text)
@@ -662,24 +723,30 @@ class StorygraphClient:
         }
         payload = {"authenticity_token": csrf}
 
-        def post_status(status_name: str):
-            return self._request(
-                f"/update-status.js?book_id={book_id}&status={status_name}",
-                method="POST",
-                data=payload,
-                headers=headers,
-                allow_redirects=False,
-            )
+        resp = self._request(
+            f"/update-status.js?book_id={book_id}&status={status}",
+            method="POST",
+            data=payload,
+            headers=headers,
+            allow_redirects=False,
+        )
 
-        resp = post_status(status)
-        if status == "currently-reading" and (
-            (resp and resp.status_code == 422) or self._is_sign_in_redirect(resp)
-        ):
-            resp = post_status("rereading")
-
-        if not resp or self._is_sign_in_redirect(resp):
+        if not resp:
             return False
-        return resp.status_code in (200, 204, 302, 303)
+        if self._is_sign_in_redirect(resp):
+            self._note_auth_expired(cookie_fingerprint, resp)
+            return False
+        if resp.status_code == 422:
+            # StoryGraph rejects a transition to a status the book already holds. That
+            # is the state we wanted, so report success rather than forcing the change
+            # through a re-read (which would restart the book with today's date).
+            self._auth_expired_cookie = None
+            return True
+
+        ok = resp.status_code in (200, 204, 302, 303)
+        if ok:
+            self._auth_expired_cookie = None
+        return ok
 
     def update_progress(self, book_id: str, percentage: float, started_at: Optional[str] = None) -> bool:
         del started_at
