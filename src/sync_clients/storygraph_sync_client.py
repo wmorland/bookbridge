@@ -15,6 +15,13 @@ logger = logging.getLogger(__name__)
 class StorygraphSyncClient(SyncClient):
     """Follower-only StoryGraph sync client (either-or mode)."""
 
+    # Progress thresholds governing StoryGraph shelf-status transitions.
+    FINISH_THRESHOLD = 0.99
+    START_THRESHOLD = 0.02
+    # A genuine re-read restarts near the beginning of the book. Anything further in
+    # on an already-finished book is a progress/edition mismatch, not a new read.
+    REREAD_MAX_PROGRESS = 0.10
+
     def __init__(self, storygraph_client: StorygraphClient, ebook_parser, abs_client=None, database_service=None, ollama_client=None, booklore_client=None, bookorbit_client=None):
         super().__init__(ebook_parser)
         self.storygraph_client = storygraph_client
@@ -243,6 +250,53 @@ class StorygraphSyncClient(SyncClient):
             matched_by,
         )
 
+    def _has_prior_storygraph_state(self, book: Book) -> bool:
+        """Whether progress for this book has ever been posted to StoryGraph before."""
+        if not self.database_service:
+            return False
+        try:
+            state = self.database_service.get_state(book.abs_id, 'storygraph')
+        except Exception as exc:
+            logger.debug("StoryGraph: could not read prior state for %s: %s", book.abs_id, exc)
+            return False
+        return bool(state and (state.percentage or 0) > 0)
+
+    def _handle_status_transition(self, book: Book, book_id: str, percentage: float) -> None:
+        """Write the shelf status only when it genuinely needs to change.
+
+        StoryGraph restamps a book's "started reading" date whenever its read status
+        changes, so re-asserting a status the book already holds walks the start date
+        forward on every sync. Mirrors HardcoverSyncClient._handle_status_transition:
+        promote only, never demote.
+        """
+        current = self.storygraph_client.get_read_status(book_id)
+
+        if percentage > self.FINISH_THRESHOLD:
+            if current != 3:
+                self.storygraph_client.update_status(book_id, 3)
+            return
+
+        if percentage <= self.START_THRESHOLD:
+            # Never demote to "to-read": that ends the read on StoryGraph, and the next
+            # real update would open a fresh one dated today.
+            return
+
+        if current == 2:
+            return  # Already currently-reading — writing it again moves the start date.
+
+        if current == 3:
+            # Confirmed finished and back near the beginning: a deliberate re-read.
+            if percentage <= self.REREAD_MAX_PROGRESS:
+                self.storygraph_client.update_status(book_id, 2, allow_rereading=True)
+            return
+
+        if current is None and self._has_prior_storygraph_state(book):
+            # Status unreadable, but this book has synced before — assume it is already
+            # on the currently-reading shelf rather than risk restamping its start date.
+            return
+
+        self.storygraph_client.update_status(book_id, 2)
+
     def update_progress(self, book: Book, request: UpdateProgressRequest) -> SyncResult:
         if not self.is_configured():
             return SyncResult(None, False)
@@ -254,12 +308,7 @@ class StorygraphSyncClient(SyncClient):
                 return SyncResult(None, False)
 
             percentage = float(request.locator_result.percentage or 0.0)
-            if percentage > 0.99:
-                self.storygraph_client.update_status(book_id, 3)
-            elif percentage > 0.02:
-                self.storygraph_client.update_status(book_id, 2)
-            else:
-                self.storygraph_client.update_status(book_id, 1)
+            self._handle_status_transition(book, book_id, percentage)
 
             updated = self.storygraph_client.update_progress(book_id, percentage)
             return SyncResult(percentage if updated else None, bool(updated))

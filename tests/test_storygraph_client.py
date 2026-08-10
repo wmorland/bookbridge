@@ -164,25 +164,102 @@ class TestStorygraphClient(unittest.TestCase):
 
     @patch("src.api.storygraph_client.requests.get")
     @patch("src.api.storygraph_client.requests.post")
-    def test_update_status_posts_authenticity_token_and_retries_rereading(self, mock_post, mock_get):
+    def test_update_status_posts_authenticity_token(self, mock_post, mock_get):
         html = '<meta name="csrf-token" content="csrf123" />'
         mock_get.return_value = Mock(status_code=200, text=html, headers={})
-        mock_post.side_effect = [
-            Mock(status_code=302, headers={"Location": "/users/sign_in"}),
-            Mock(status_code=200, headers={}),
-        ]
+        mock_post.return_value = Mock(status_code=200, headers={})
 
         ok = self.client.update_status("book-1", 2)
 
         self.assertTrue(ok)
-        self.assertEqual(mock_post.call_count, 2)
-        first_url = mock_post.call_args_list[0].args[0]
-        second_url = mock_post.call_args_list[1].args[0]
-        self.assertIn("/update-status.js?book_id=book-1&status=currently-reading", first_url)
-        self.assertIn("/update-status.js?book_id=book-1&status=rereading", second_url)
-        self.assertEqual(mock_post.call_args_list[0].kwargs["data"], {"authenticity_token": "csrf123"})
-        self.assertEqual(mock_post.call_args_list[0].kwargs["headers"]["X-CSRF-Token"], "csrf123")
-        self.assertFalse(mock_post.call_args_list[0].kwargs["allow_redirects"])
+        self.assertEqual(mock_post.call_count, 1)
+        self.assertIn(
+            "/update-status.js?book_id=book-1&status=currently-reading",
+            mock_post.call_args.args[0],
+        )
+        self.assertEqual(mock_post.call_args.kwargs["data"], {"authenticity_token": "csrf123"})
+        self.assertEqual(mock_post.call_args.kwargs["headers"]["X-CSRF-Token"], "csrf123")
+        self.assertFalse(mock_post.call_args.kwargs["allow_redirects"])
+
+    @patch("src.api.storygraph_client.requests.get")
+    @patch("src.api.storygraph_client.requests.post")
+    def test_update_status_treats_422_as_already_in_status(self, mock_post, mock_get):
+        """422 means the book already holds the status — never retry as a re-read.
+
+        Retrying with `rereading` would open a new read dated today, moving the book's
+        "started reading" date.
+        """
+        html = '<meta name="csrf-token" content="csrf123" />'
+        mock_get.return_value = Mock(status_code=200, text=html, headers={})
+        mock_post.return_value = Mock(status_code=422, headers={})
+
+        ok = self.client.update_status("book-1", 2)
+
+        self.assertTrue(ok)
+        self.assertEqual(mock_post.call_count, 1)
+        self.assertNotIn("rereading", mock_post.call_args.args[0])
+
+    @patch("src.api.storygraph_client.requests.get")
+    @patch("src.api.storygraph_client.requests.post")
+    def test_update_status_sign_in_redirect_fails_without_rereading(self, mock_post, mock_get):
+        html = '<meta name="csrf-token" content="csrf123" />'
+        mock_get.return_value = Mock(status_code=200, text=html, headers={})
+        mock_post.return_value = Mock(status_code=302, headers={"Location": "/users/sign_in"})
+
+        ok = self.client.update_status("book-1", 2)
+
+        self.assertFalse(ok)
+        self.assertEqual(mock_post.call_count, 1)
+        self.assertNotIn("rereading", mock_post.call_args.args[0])
+        # The auth circuit breaker is tripped, so the next write short-circuits.
+        self.assertFalse(self.client.update_status("book-1", 2))
+        self.assertEqual(mock_post.call_count, 1)
+
+    @patch("src.api.storygraph_client.requests.get")
+    @patch("src.api.storygraph_client.requests.post")
+    def test_update_status_rereading_only_when_explicitly_allowed(self, mock_post, mock_get):
+        html = '<meta name="csrf-token" content="csrf123" />'
+        mock_get.return_value = Mock(status_code=200, text=html, headers={})
+        mock_post.return_value = Mock(status_code=200, headers={})
+
+        ok = self.client.update_status("book-1", 2, allow_rereading=True)
+
+        self.assertTrue(ok)
+        self.assertIn("/update-status.js?book_id=book-1&status=rereading", mock_post.call_args.args[0])
+
+    @patch("src.api.storygraph_client.requests.get")
+    def test_get_read_status_parses_label(self, mock_get):
+        html = '<div class="read-status-label">currently reading</div>'
+        mock_get.return_value = Mock(status_code=200, text=html, headers={})
+
+        self.assertEqual(self.client.get_read_status("book-1"), 2)
+
+    @patch("src.api.storygraph_client.requests.get")
+    def test_get_read_status_unknown_label_returns_none(self, mock_get):
+        mock_get.return_value = Mock(status_code=200, text="<div>no status here</div>", headers={})
+
+        self.assertIsNone(self.client.get_read_status("book-1"))
+
+    @patch("src.api.storygraph_client.requests.get")
+    def test_get_user_book_does_not_invent_a_start_date(self, mock_get):
+        html = '<div class="read-status-label">currently reading</div>'
+        mock_get.return_value = Mock(status_code=200, text=html, headers={})
+
+        user_book = self.client.get_user_book("book-1")
+
+        self.assertIsNone(user_book["user_book_reads"][0]["started_at"])
+
+    @patch("src.api.storygraph_client.requests.get")
+    def test_get_user_book_reads_existing_start_date(self, mock_get):
+        html = (
+            '<div class="read-status-label">currently reading</div>'
+            '<input name="read_status[started_on]" value="2026-08-05" />'
+        )
+        mock_get.return_value = Mock(status_code=200, text=html, headers={})
+
+        user_book = self.client.get_user_book("book-1")
+
+        self.assertEqual(user_book["user_book_reads"][0]["started_at"], "2026-08-05")
 
     @patch("src.api.storygraph_client.requests.get")
     @patch("src.api.storygraph_client.requests.post")
